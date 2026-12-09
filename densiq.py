@@ -444,7 +444,3 @@ def multi_quant(results, table, compounds, response="area", model="Linear"):
                    .reset_index())
         summary.columns.name = None
     return dict(per_compound=per, long=long, summary=summary)
-
-
-       
-   
