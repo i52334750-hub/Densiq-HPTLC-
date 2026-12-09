@@ -13,17 +13,49 @@ RESULT_COLS = ["lane", "band", "Rf", "Rf_start", "Rf_end", "peak_y",
 # --------------------------------------------------------------------------
 # Lanes
 # --------------------------------------------------------------------------
+def _run_around(col, i, level):
+    l = r = i
+    while l > 0 and col[l - 1] >= level:
+        l -= 1
+    while r < len(col) - 1 and col[r + 1] >= level:
+        r += 1
+    return l, r
+
+
+def _centre_on_signal(gray, y_front, y_origin, cl, cr, c0, wd):
+    """x-centre of the darkest band column inside the search range [cl, cr]."""
+    sub = gray[y_front:y_origin, cl:cr].astype(float)
+    if sub.shape[1] < 5:
+        return c0
+    col = uniform_filter1d(np.percentile(sub, 98, axis=0), 5)
+    if col.max() - col.min() < 10:                       # empty lane
+        return c0
+    x = np.arange(cl, cr)
+    score = (col - col.min()) * (1 - 0.5 * np.abs(x - c0) / wd)
+    i = int(np.argmax(score))
+    lo = col.min()
+    l, r = _run_around(col, i, lo + 0.5 * (col[i] - lo))
+    return cl + (l + r) / 2.0
+
+
 def lane_windows(gray, y_front, y_origin, x0, x1, n_lanes=0, trim=0.2):
-    """Return [(lane_no, xl, xr)]. Equal split if n_lanes>0, else auto-detect."""
+    """Return [(lane, xl, xr, cell_l, cell_r)]. The scan window follows the
+    real band position inside each lane, so a slightly off lane grid still works."""
     y_front, y_origin, x0, x1 = int(y_front), int(y_origin), int(x0), int(x1)
+    out = []
     if n_lanes and n_lanes > 0:
         edges = np.linspace(x0, x1, int(n_lanes) + 1)
-        out = []
         for i in range(int(n_lanes)):
             wd = edges[i + 1] - edges[i]
-            xl = int(edges[i] + trim * wd)
-            xr = int(edges[i + 1] - trim * wd)
-            out.append((i + 1, xl, max(xr, xl + 1)))
+            c0 = (edges[i] + edges[i + 1]) / 2
+            sl = max(0, int(edges[i] - 0.2 * wd))
+            sr = min(gray.shape[1], int(edges[i + 1] + 0.2 * wd))
+            c = _centre_on_signal(gray, y_front, y_origin, sl, sr, c0, wd)
+            if not (edges[i] <= c <= edges[i + 1]):      # belongs to a neighbour
+                c = c0
+            hw = (0.5 - trim) * wd
+            xl = int(c - hw)
+            out.append((i + 1, xl, max(int(c + hw), xl + 1), sl, sr))
         return out
 
     col = gray[y_front:y_origin, x0:x1].astype(float).mean(axis=0)
@@ -38,13 +70,28 @@ def lane_windows(gray, y_front, y_origin, x0, x1, n_lanes=0, trim=0.2):
     if len(pk) == 0:
         return []
     _, _, left, right = peak_widths(col - col.min(), pk, rel_height=0.5)
-    out = []
     for i, (l, r) in enumerate(zip(left, right)):
         wd = r - l
         xl = int(x0 + l + trim * wd)
         xr = int(x0 + r - trim * wd)
-        out.append((i + 1, xl, max(xr, xl + 1)))
+        out.append((i + 1, xl, max(xr, xl + 1),
+                    int(max(0, x0 + l - 0.3 * wd)),
+                    int(min(gray.shape[1], x0 + r + 0.3 * wd))))
     return out
+
+
+def _band_xrange(gray, y1, y2, cl, cr, xl, xr):
+    """Horizontal extent of one band, so its box hugs the band itself."""
+    seg = gray[int(y1):int(y2) + 1, cl:cr].astype(float).mean(axis=0)
+    seg = uniform_filter1d(seg, 3)
+    seg = seg - np.percentile(seg, 10)
+    a, b = max(xl - cl, 0), min(xr - cl, len(seg))
+    if b - a < 2 or seg[a:b].max() <= 0:
+        return xl, xr
+    c = a + int(np.argmax(seg[a:b]))
+    l, r = _run_around(seg, c, 0.3 * seg[c])
+    pad = max(1, int(0.15 * (r - l)))
+    return cl + l - pad, cl + r + pad
 
 
 # --------------------------------------------------------------------------
@@ -76,7 +123,7 @@ def lane_profile(gray, y_front, y_origin, xl, xr, smooth=7, baseline="percentile
 # --------------------------------------------------------------------------
 # Band detection (every band separately)
 # --------------------------------------------------------------------------
-def find_bands(prof, sens_pct=5.0, min_dist=4, resolve_overlap=False):
+def find_bands(prof, sens_pct=5.0, min_dist=4, resolve_overlap=False, min_dip=0.12):
     """Return list of (peak_idx, left_idx, right_idx), one per band.
 
     Bands are separated at the valley between neighbours, so a lane with
@@ -105,6 +152,19 @@ def find_bands(prof, sens_pct=5.0, min_dist=4, resolve_overlap=False):
                            distance=min_dist)
     if len(pk) == 0:
         return []
+
+    # a dark band with a flat or noisy top is one band, not two: merge
+    # neighbours whose valley is shallower than min_dip of the smaller peak
+    if not resolve_overlap and len(pk) > 1:
+        keep = [int(pk[0])]
+        for p in pk[1:]:
+            q = keep[-1]
+            if prof[q:p + 1].min() >= (1 - min_dip) * min(prof[q], prof[p]):
+                if prof[p] > prof[q]:
+                    keep[-1] = int(p)
+            else:
+                keep.append(int(p))
+        pk = np.array(keep, dtype=int)
 
     # split points between neighbouring bands
     splits = []
@@ -161,9 +221,9 @@ def analyze(gray, y_front, y_origin, x0, x1, n_lanes=0, smooth=7,
 
     # pass 1: candidate bands in every lane
     lanes, cand = {}, []
-    for lane, xl, xr in lane_windows(gray, y_front, y_origin, x0, x1, n_lanes):
+    for lane, xl, xr, cl, cr in lane_windows(gray, y_front, y_origin, x0, x1, n_lanes):
         prof = lane_profile(gray, y_front, y_origin, xl, xr, smooth, baseline)
-        lanes[lane] = (prof, xl, xr)
+        lanes[lane] = (prof, xl, xr, cl, cr)
         for p, l, r in find_bands(prof, sens_pct, min_dist, resolve_overlap):
             rf = (y_origin - (y_front + p)) / span
             if edge_margin <= rf <= 1 - edge_margin:
@@ -175,7 +235,7 @@ def analyze(gray, y_front, y_origin, x0, x1, n_lanes=0, smooth=7,
     # pass 2: keep only the real bands, number them, measure them
     spots, res = [], []
     profiles = {lane: v[0] for lane, v in lanes.items()}
-    for lane, (prof, xl, xr) in lanes.items():
+    for lane, (prof, xl, xr, cl, cr) in lanes.items():
         keep = [c for c in cand if c[0] == lane and c[4] >= cutoff]
         keep.sort(key=lambda c: -c[1])                  # bottom (origin) first
         areas = [_band_area(prof, l, r) for _, _, l, r, _ in keep]
@@ -189,8 +249,9 @@ def analyze(gray, y_front, y_origin, x0, x1, n_lanes=0, smooth=7,
                 Rf_end=round((y_origin - yl) / span, 3),
                 peak_y=int(yp), height=round(hgt, 1),
                 area=round(a, 1), area_pct=round(100 * a / tot, 1)))
-            spots.append(dict(lane=int(lane), band=k, x1=xl, x2=xr, y1=yl, y2=yr,
-                              cx=(xl + xr) / 2, cy=(yl + yr) / 2))
+            bx1, bx2 = _band_xrange(gray, yl, yr, cl, cr, xl, xr)
+            spots.append(dict(lane=int(lane), band=k, x1=bx1, x2=bx2, y1=yl, y2=yr,
+                              cx=(bx1 + bx2) / 2, cy=(yl + yr) / 2))
 
     results = pd.DataFrame(res, columns=RESULT_COLS)
     results.attrs["cutoff"] = cutoff
@@ -242,7 +303,6 @@ def linearity(results, table, rf_target, rf_tol=0.05, response="area",
     """
     out = dict(stats=None, standards=pd.DataFrame(), samples=pd.DataFrame(),
                missing=[], fit_coef=None)
-    names = dict(zip(table.lane, table.name))
 
     std_rows = []
     for r in table[(table.role == "Standard") & table.conc.notna()].itertuples():
