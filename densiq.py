@@ -80,6 +80,16 @@ def lane_windows(gray, y_front, y_origin, x0, x1, n_lanes=0, trim=0.2):
     return out
 
 
+def _tight_y(prof, p, l, r, frac=0.25):
+    """Visible top/bottom of a band (rows, relative to the profile), used only
+    for drawing the box. Areas still use the wider l..r range."""
+    lo, hi = p, p
+    while lo > l and prof[lo - 1] >= frac * prof[p]:
+        lo -= 1
+    while hi < r and prof[hi + 1] >= frac * prof[p]:
+        hi += 1
+    return lo, hi
+
 def _band_xrange(gray, y1, y2, cl, cr, xl, xr):
     """Horizontal extent of one band, so its box hugs the band itself."""
     seg = gray[int(y1):int(y2) + 1, cl:cr].astype(float).mean(axis=0)
@@ -89,8 +99,8 @@ def _band_xrange(gray, y1, y2, cl, cr, xl, xr):
     if b - a < 2 or seg[a:b].max() <= 0:
         return xl, xr
     c = a + int(np.argmax(seg[a:b]))
-    l, r = _run_around(seg, c, 0.3 * seg[c])
-    pad = max(1, int(0.15 * (r - l)))
+    l, r = _run_around(seg, c, 0.25 * seg[c])
+    pad = max(1, int(0.05 * (r - l)))
     return cl + l - pad, cl + r + pad
 
 
@@ -249,14 +259,16 @@ def analyze(gray, y_front, y_origin, x0, x1, n_lanes=0, smooth=7,
                 Rf_end=round((y_origin - yl) / span, 3),
                 peak_y=int(yp), height=round(hgt, 1),
                 area=round(a, 1), area_pct=round(100 * a / tot, 1)))
-            bx1, bx2 = _band_xrange(gray, yl, yr, cl, cr, xl, xr)
-            spots.append(dict(lane=int(lane), band=k, x1=bx1, x2=bx2, y1=yl, y2=yr,
-                              cx=(bx1 + bx2) / 2, cy=(yl + yr) / 2))
+            # tight box that hugs the visible band (drawing only)
+            t1, t2 = _tight_y(prof, p, l, r)
+            by1, by2 = y_front + t1, y_front + t2
+            bx1, bx2 = _band_xrange(gray, by1, by2, cl, cr, xl, xr)
+            spots.append(dict(lane=int(lane), band=k, x1=bx1, x2=bx2, y1=by1, y2=by2,
+                              cx=(bx1 + bx2) / 2, cy=(by1 + by2) / 2))
 
     results = pd.DataFrame(res, columns=RESULT_COLS)
     results.attrs["cutoff"] = cutoff
     return pd.DataFrame(spots, columns=SPOT_COLS), profiles, results
-
 
 # --------------------------------------------------------------------------
 # Linearity and quantification
