@@ -119,10 +119,14 @@ def find_bands(prof, sens_pct=5.0, min_dist=4, resolve_overlap=False):
         sl = splits[i - 1] if i > 0 else 0
         sr = splits[i] if i < len(splits) else n - 1
         h = prof[c]
-        seg = np.where(prof[sl:c + 1] <= 0.05 * h)[0]
-        l = sl + seg[-1] if len(seg) else sl
-        seg = np.where(prof[c:sr + 1] <= 0.05 * h)[0]
-        r = c + seg[0] if len(seg) else sr
+        # half-height edges, then widened to about +/-2.3 sigma so the whole
+        # band is integrated but a smear tail cannot stretch the box
+        seg = np.where(prof[sl:c + 1] <= 0.5 * h)[0]
+        hl = sl + seg[-1] if len(seg) else sl
+        seg = np.where(prof[c:sr + 1] <= 0.5 * h)[0]
+        hr = c + seg[0] if len(seg) else sr
+        l = max(sl, int(round(c - 2.0 * (c - hl))))
+        r = min(sr, int(round(c + 2.0 * (hr - c))))
         bands.append((int(c), int(l), int(max(r, l + 1))))
     return bands
 
@@ -140,39 +144,57 @@ def _band_area(prof, l, r):
 # --------------------------------------------------------------------------
 def analyze(gray, y_front, y_origin, x0, x1, n_lanes=0, smooth=7,
             sens_pct=5.0, min_dist=4, baseline="percentile",
-            resolve_overlap=False):
-    """Scan every lane and detect every band individually.
+            resolve_overlap=False, min_strength_pct=20.0, edge_margin=0.05):
+    """Scan every lane and detect real bands only, each one separately.
 
-    Returns (spots, profiles, results)
-      spots    : one box per band (for the overlay)
-      profiles : {lane: densitogram array, front -> origin}
-      results  : one row per band: lane, band, Rf, height, area, area_pct
+    min_strength_pct : a band is kept only if its height is at least this %
+                       of the strongest band on the whole plate. This removes
+                       noise, faint streaks, ruler ticks and empty-lane junk.
+    edge_margin      : ignore anything within this Rf distance of the origin
+                       or the solvent front.
+
+    Returns (spots, profiles, results); results.attrs["cutoff"] holds the
+    height cutoff that was applied.
     """
     y_front, y_origin = int(y_front), int(y_origin)
     span = max(y_origin - y_front, 1)
-    spots, res, profiles = [], [], {}
 
+    # pass 1: candidate bands in every lane
+    lanes, cand = {}, []
     for lane, xl, xr in lane_windows(gray, y_front, y_origin, x0, x1, n_lanes):
         prof = lane_profile(gray, y_front, y_origin, xl, xr, smooth, baseline)
-        profiles[lane] = prof
-        bands = find_bands(prof, sens_pct, min_dist, resolve_overlap)
-        bands.sort(key=lambda b: -b[0])               # bottom (origin) first
-        areas = [_band_area(prof, l, r) for _, l, r in bands]
+        lanes[lane] = (prof, xl, xr)
+        for p, l, r in find_bands(prof, sens_pct, min_dist, resolve_overlap):
+            rf = (y_origin - (y_front + p)) / span
+            if edge_margin <= rf <= 1 - edge_margin:
+                cand.append((lane, p, l, r, float(prof[p])))
+
+    ref = max((c[4] for c in cand), default=0.0)
+    cutoff = ref * min_strength_pct / 100.0
+
+    # pass 2: keep only the real bands, number them, measure them
+    spots, res = [], []
+    profiles = {lane: v[0] for lane, v in lanes.items()}
+    for lane, (prof, xl, xr) in lanes.items():
+        keep = [c for c in cand if c[0] == lane and c[4] >= cutoff]
+        keep.sort(key=lambda c: -c[1])                  # bottom (origin) first
+        areas = [_band_area(prof, l, r) for _, _, l, r, _ in keep]
         tot = sum(areas) or 1.0
-        for k, ((p, l, r), a) in enumerate(zip(bands, areas), start=1):
+        for k, ((_, p, l, r, hgt), a) in enumerate(zip(keep, areas), start=1):
             yp, yl, yr = y_front + p, y_front + l, y_front + r
             res.append(dict(
                 lane=int(lane), band=k,
                 Rf=round((y_origin - yp) / span, 3),
                 Rf_start=round((y_origin - yr) / span, 3),
                 Rf_end=round((y_origin - yl) / span, 3),
-                peak_y=int(yp), height=round(float(prof[p]), 1),
+                peak_y=int(yp), height=round(hgt, 1),
                 area=round(a, 1), area_pct=round(100 * a / tot, 1)))
             spots.append(dict(lane=int(lane), band=k, x1=xl, x2=xr, y1=yl, y2=yr,
                               cx=(xl + xr) / 2, cy=(yl + yr) / 2))
 
-    return (pd.DataFrame(spots, columns=SPOT_COLS), profiles,
-            pd.DataFrame(res, columns=RESULT_COLS))
+    results = pd.DataFrame(res, columns=RESULT_COLS)
+    results.attrs["cutoff"] = cutoff
+    return pd.DataFrame(spots, columns=SPOT_COLS), profiles, results
 
 
 # --------------------------------------------------------------------------
@@ -278,3 +300,6 @@ def linearity(results, table, rf_target, rf_tol=0.05, response="area",
                          response=float(b[response]), conc_calc=c, status=status))
     out["samples"] = pd.DataFrame(rows).round(4)
     return out
+
+       
+   
