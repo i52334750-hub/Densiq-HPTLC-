@@ -375,3 +375,76 @@ def linearity(results, table, rf_target, rf_tol=0.05, response="area",
 
        
    
+
+
+# --------------------------------------------------------------------------
+# Multi-compound quantification (added): several standards -> unknown lanes
+# --------------------------------------------------------------------------
+def _applies(s, name):
+    """Does a standard lane's 'standard_of' text cover this compound?
+    Blank or 'All' = every compound; otherwise a comma-separated list."""
+    s = "" if (s is None or (isinstance(s, float) and np.isnan(s))) else str(s)
+    items = [x.strip().lower() for x in s.split(",") if x.strip()]
+    return (not items) or "all" in items or name.strip().lower() in items
+
+
+def multi_quant(results, table, compounds, response="area", model="Linear"):
+    """Quantify every compound in every sample lane.
+
+    table     : lane, name, role (Standard/Sample/Ignore), conc, volume,
+                dilution, standard_of
+                conc      = concentration of the standard solution (e.g. ug/mL)
+                volume    = volume applied on the plate (uL)
+                dilution  = dilution factor of a sample (1 = not diluted)
+    compounds : compound, rf, tol
+    The calibration is amount per band (conc x volume) vs peak response.
+    The unknown's amount is divided by its applied volume and multiplied by its
+    dilution factor to give the concentration of the original sample.
+    Returns dict(per_compound={name: linearity output}, long=DataFrame,
+                 summary=DataFrame)
+    """
+    t = table.copy().reset_index(drop=True)
+    vol = pd.to_numeric(t["volume"], errors="coerce").fillna(1.0)
+    vol = vol.where(vol > 0, 1.0)
+    dil = pd.to_numeric(t["dilution"], errors="coerce").fillna(1.0)
+    dil = dil.where(dil > 0, 1.0)
+    vol_by = dict(zip(t.lane.astype(int), vol))
+    dil_by = dict(zip(t.lane.astype(int), dil))
+    conc_num = pd.to_numeric(t["conc"], errors="coerce")
+
+    per, rows = {}, []
+    for c in compounds.itertuples():
+        name = "" if pd.isna(c.compound) else str(c.compound).strip()
+        if not name or pd.isna(c.rf):
+            continue
+        tol = 0.05 if pd.isna(c.tol) else float(c.tol)
+        is_std = ((t.role == "Standard") & conc_num.notna()
+                  & t.standard_of.apply(lambda s: _applies(s, name)))
+        t2 = pd.DataFrame({
+            "lane": t.lane, "name": t.name,
+            "conc": (conc_num * vol).where(is_std),
+            "role": np.where(is_std, "Standard",
+                             np.where(t.role == "Sample", "Sample", "Ignore"))})
+        out = linearity(results, t2, float(c.rf), tol, response, model)
+        per[name] = out
+        for r in out["samples"].itertuples():
+            lane = int(r.lane)
+            amount = r.conc_calc
+            conc = (amount / vol_by[lane] * dil_by[lane]
+                    if pd.notna(amount) else np.nan)
+            rows.append(dict(lane=lane, sample=r.name, compound=name, Rf=r.Rf,
+                             amount_per_band=amount, conc=conc, status=r.status))
+    long = pd.DataFrame(rows, columns=["lane", "sample", "compound", "Rf",
+                                       "amount_per_band", "conc", "status"]).round(4)
+    if long.empty:
+        summary = pd.DataFrame(columns=["lane", "sample"])
+    else:
+        summary = (long.pivot_table(index=["lane", "sample"], columns="compound",
+                                    values="conc", aggfunc="first")
+                   .reset_index())
+        summary.columns.name = None
+    return dict(per_compound=per, long=long, summary=summary)
+
+
+       
+   
