@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from densiq import MODELS, analyze, linearity, multi_quant 
+from densiq import MODELS, analyze, linearity
 
 st.set_page_config(page_title="DensiQ", layout="wide")
 st.title("DensiQ: HPTLC densitometry")
@@ -67,7 +67,7 @@ if results.empty:
                "dark-bands checkbox.")
     st.stop()
 
-tab1, tab2 = st.tabs(["Bands and densitograms", "Linearity and quantification" "Multi-compound quantification"])
+tab1, tab2 = st.tabs(["Bands and densitograms", "Linearity and quantification"])
 
 # ------------------------------------------------------------------ tab 1
 with tab1:
@@ -236,98 +236,5 @@ with tab2:
         d3.download_button("Download Excel report", buf.getvalue(),
                            "DensiQ_results.xlsx")
 
-
-with tab3:
-    st.subheader("Quantify the drug(s) in unknown lanes from several standards")
-    st.caption("Mark standard lanes with their concentration and applied volume. "
-               "List each compound with its Rf. The app builds one calibration per "
-               "compound and reports its concentration in every sample lane.")
-
-    st.markdown("**1. Compounds to quantify (name and Rf)**")
-    if "mq_comp" not in st.session_state:
-        st.session_state["mq_comp"] = pd.DataFrame({
-            "compound": ["Drug 1"],
-            "rf": [round(float(results.loc[results.area.idxmax(), "Rf"]), 2)],
-            "tol": [0.05]})
-    comp = st.data_editor(st.session_state["mq_comp"], num_rows="dynamic",
-                          hide_index=True, key="mq_comp_ed")
-
-    st.markdown("**2. Lanes: role, concentration, volume applied, dilution**")
-    st.caption("Standard concentration e.g. 100, 50, 10 (µg/mL). Volume = µL applied. "
-               "Dilution factor is for samples (1 = not diluted). 'standard_of' = "
-               "compound this standard is for; blank or All = every compound.")
-    lane_key = tuple(lanes)
-    if st.session_state.get("mq_lane_key") != lane_key:
-        st.session_state["mq_lane_key"] = lane_key
-        st.session_state["mq_lanes"] = pd.DataFrame({
-            "lane": lanes, "name": [f"Lane {l}" for l in lanes],
-            "role": ["Sample"] * len(lanes), "conc": [np.nan] * len(lanes),
-            "volume": [10.0] * len(lanes), "dilution": [1.0] * len(lanes),
-            "standard_of": [""] * len(lanes)})
-    mt = st.data_editor(
-        st.session_state["mq_lanes"], hide_index=True, disabled=["lane"],
-        key="mq_lane_ed",
-        column_config={"role": st.column_config.SelectboxColumn(
-            "role", options=["Standard", "Sample", "Ignore"], required=True)})
-
-    q1, q2, q3 = st.columns(3)
-    mq_resp = q1.selectbox("Response", ["area", "height"], key="mq_resp")
-    mq_model = q2.selectbox("Calibration model", MODELS, key="mq_model")
-    unit = q3.text_input("Concentration unit", "µg/mL", key="mq_unit")
-
-    comp_ok = comp.dropna(subset=["compound", "rf"]) if len(comp) else comp
-    if comp_ok.empty:
-        st.info("Add at least one compound with its Rf.")
-    elif not ((mt.role == "Standard") & mt.conc.notna()).any():
-        st.info("Mark at least 2 lanes as Standard and enter their concentration.")
-    else:
-        mq = multi_quant(results, mt, comp_ok, mq_resp, mq_model)
-
-        st.markdown("**3. Calibration of each compound**")
-        cols = st.columns(max(1, min(3, len(mq["per_compound"]))))
-        for i, (cname, o) in enumerate(mq["per_compound"].items()):
-            with cols[i % len(cols)]:
-                s_ = o["stats"]
-                if s_ is None:
-                    st.warning(f"{cname}: not enough standards with a band near "
-                               "the target Rf (need 2 or more, 3+ is better).")
-                    continue
-                std = o["standards"]
-                fig5, ax5 = plt.subplots(figsize=(4, 3))
-                ax5.scatter(std.conc, std.response, zorder=3)
-                xx = np.linspace(0, std.conc.max() * 1.05, 80)
-                ax5.plot(xx, np.polyval(o["fit_coef"], xx), "--")
-                ax5.set_xlabel(f"Amount per band ({unit} x µL)")
-                ax5.set_ylabel(f"Peak {mq_resp}")
-                ax5.set_title(f"{cname}: R² = {s_['r2']:.4f}", fontsize=9)
-                st.pyplot(fig5)
-                plt.close(fig5)
-                if s_["n"] < 3:
-                    st.warning(f"{cname}: only {s_['n']} standards, R² not meaningful.")
-                elif s_["r2"] < 0.99:
-                    st.warning(f"{cname}: R² below 0.99.")
-                if o["missing"]:
-                    st.caption(f"No band found in standard lane(s) {o['missing']}.")
-
-        st.markdown(f"**4. Concentration in each sample lane ({unit}, after dilution)**")
-        if mq["summary"].empty:
-            st.info("No lanes are marked Sample, or no calibration could be built.")
-        else:
-            st.dataframe(mq["summary"])
-            st.caption("Detail with Rf, amount per band and range check:")
-            st.dataframe(mq["long"])
-            if (mq["long"].status != "within range").any():
-                st.caption("Results outside the standard range are extrapolated and "
-                           "less reliable. Re-spot with a different volume or dilution.")
-            buf3 = BytesIO()
-            with pd.ExcelWriter(buf3, engine="openpyxl") as xw3:
-                mq["summary"].to_excel(xw3, sheet_name="Summary", index=False)
-                mq["long"].to_excel(xw3, sheet_name="Detail", index=False)
-                for cname, o in mq["per_compound"].items():
-                    if o["stats"] is not None:
-                        o["standards"].to_excel(xw3, sheet_name=f"Std {cname}"[:31], index=False)
-            st.download_button("Download quantification Excel", buf3.getvalue(),
-                               "DensiQ_quantification.xlsx")
-            
 
  
