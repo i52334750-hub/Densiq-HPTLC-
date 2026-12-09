@@ -372,7 +372,57 @@ def linearity(results, table, rf_target, rf_tol=0.05, response="area",
                          response=float(b[response]), conc_calc=c, status=status))
     out["samples"] = pd.DataFrame(rows).round(4)
     return out
+def _applies(s, name):
+    s = "" if (s is None or (isinstance(s, float) and np.isnan(s))) else str(s)
+    items = [x.strip().lower() for x in s.split(",") if x.strip()]
+    return (not items) or "all" in items or name.strip().lower() in items
 
+
+def multi_quant(results, table, compounds, response="area", model="Linear"):
+    """table: lane, name, role, conc, volume, dilution, standard_of
+    compounds: compound, rf, tol
+    Calibration = amount per band (conc x volume) vs response.
+    Sample conc = amount / applied volume x dilution."""
+    t = table.copy().reset_index(drop=True)
+    vol = pd.to_numeric(t["volume"], errors="coerce").fillna(1.0)
+    vol = vol.where(vol > 0, 1.0)
+    dil = pd.to_numeric(t["dilution"], errors="coerce").fillna(1.0)
+    dil = dil.where(dil > 0, 1.0)
+    vol_by = dict(zip(t.lane.astype(int), vol))
+    dil_by = dict(zip(t.lane.astype(int), dil))
+    conc_num = pd.to_numeric(t["conc"], errors="coerce")
+
+    per, rows = {}, []
+    for c in compounds.itertuples():
+        name = "" if pd.isna(c.compound) else str(c.compound).strip()
+        if not name or pd.isna(c.rf):
+            continue
+        tol = 0.05 if pd.isna(c.tol) else float(c.tol)
+        is_std = ((t.role == "Standard") & conc_num.notna()
+                  & t.standard_of.apply(lambda s: _applies(s, name)))
+        t2 = pd.DataFrame({
+            "lane": t.lane, "name": t.name,
+            "conc": (conc_num * vol).where(is_std),
+            "role": np.where(is_std, "Standard",
+                             np.where(t.role == "Sample", "Sample", "Ignore"))})
+        out = linearity(results, t2, float(c.rf), tol, response, model)
+        per[name] = out
+        for r in out["samples"].itertuples():
+            lane = int(r.lane)
+            amount = r.conc_calc
+            conc = (amount / vol_by[lane] * dil_by[lane]
+                    if pd.notna(amount) else np.nan)
+            rows.append(dict(lane=lane, sample=r.name, compound=name, Rf=r.Rf,
+                             amount_per_band=amount, conc=conc, status=r.status))
+    long = pd.DataFrame(rows, columns=["lane", "sample", "compound", "Rf",
+                                       "amount_per_band", "conc", "status"]).round(4)
+    if long.empty:
+        summary = pd.DataFrame(columns=["lane", "sample"])
+    else:
+        summary = (long.pivot_table(index=["lane", "sample"], columns="compound",
+                                    values="conc", aggfunc="first").reset_index())
+        summary.columns.name = None
+    return dict(per_compound=per, long=long, summary=summary)
        
    
 
