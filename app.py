@@ -33,6 +33,14 @@ n_lanes = sb.number_input("Number of lanes (0 = auto)", 0, 30, 7)
 dark = sb.checkbox("Dark bands on light plate", value=True)
 
 sb.header("Band detection")
+strength = sb.slider("Minimum band strength (% of strongest band)", 1, 80, 15,
+                     help="Main de-clutter control. Bands weaker than this "
+                          "percentage of the plate's strongest band are ignored. "
+                          "Raise it to remove faint streaks and noise; lower it "
+                          "to keep faint bands.")
+edge = sb.slider("Ignore zone near origin and front (Rf)", 0.0, 0.30, 0.10, 0.01,
+                 help="Bands closer than this to the origin or solvent front "
+                      "are ignored.")
 sens = sb.slider("Sensitivity: min band prominence (%)", 1, 50, 5,
                  help="Lower = finds weaker bands and splits close bands more. "
                       "Higher = fewer, stronger bands only.")
@@ -52,10 +60,11 @@ if y_origin - y_front < 20:
 ana = 255 - gray if dark else gray
 spots, profiles, results = analyze(ana, y_front, y_origin, x_rng[0], x_rng[1],
                                    int(n_lanes), smooth, sens, min_dist, base,
-                                   resolve)
+                                   resolve, strength, edge)
 if results.empty:
-    st.warning("No bands detected. Lower the sensitivity value or check the "
-               "origin / front lines and the dark-bands checkbox.")
+    st.warning("No bands detected. Lower the minimum band strength or the "
+               "sensitivity value, or check the origin / front lines and the "
+               "dark-bands checkbox.")
     st.stop()
 
 tab1, tab2 = st.tabs(["Bands and densitograms", "Linearity and quantification"])
@@ -101,6 +110,9 @@ with tab1:
                              textcoords="offset points", xytext=(0, 6), ha="center")
     ax2.set_xlabel("Rf")
     ax2.set_ylabel("Intensity")
+    if sel != "All lanes":
+        ax2.axhline(results.attrs.get("cutoff", 0), c="grey", ls=":", lw=1,
+                    label="min strength")
     ax2.legend(fontsize=7)
     c2.pyplot(fig2)
     plt.close(fig2)
