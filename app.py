@@ -30,7 +30,10 @@ y_front = sb.slider("Solvent front (y px)", 0, h - 1, int(h * 0.15))
 y_origin = sb.slider("Origin (y px)", 0, h - 1, int(h * 0.90))
 x_rng = sb.slider("Plate x-range (px)", 0, w - 1, (int(w * 0.05), int(w * 0.95)))
 n_lanes = sb.number_input("Number of lanes (0 = auto)", 0, 30, 7)
-dark = sb.checkbox("Dark bands on light plate", value=True)
+_bg = float(np.median(gray[int(y_front):int(y_origin), x_rng[0]:x_rng[1]]))
+dark = sb.checkbox("Dark bands on light plate", value=_bg > 110,
+                   help="Ticked = dark bands on a light plate (white light). "
+                        "Unticked = bright bands on a dark plate (UV).")
 
 sb.header("Band detection")
 strength = sb.slider("Minimum band strength (% of strongest band)", 1, 80, 15,
