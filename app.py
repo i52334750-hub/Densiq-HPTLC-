@@ -1,4 +1,5 @@
 import itertools
+import re
 from io import BytesIO
 
 import cv2
@@ -11,6 +12,24 @@ from densiq import MODELS, analyze, prepare_plate_image, quantify_analyte
 
 st.set_page_config(page_title="DensiQ: HPTLC Densitometry", layout="wide")
 st.title("DensiQ: HPTLC Band Detection & Quantification")
+
+UNIT_OPTIONS = ["ng/band", "µg/band", "µg/ml", "mg/ml", "ppm", "% w/v"]
+
+
+def parse_conc_and_unit(raw_val, fallback_unit="µg/ml"):
+    """Extract numeric concentration and optional inline unit (e.g. '100 mg/ml' -> (100.0, 'mg/ml'))."""
+    if raw_val is None or (isinstance(raw_val, float) and np.isnan(raw_val)):
+        return np.nan, fallback_unit
+    s = str(raw_val).strip()
+    if not s or s.lower() == "nan":
+        return np.nan, fallback_unit
+    m = re.match(r"^([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s*(.*)$", s)
+    if not m:
+        return np.nan, fallback_unit
+    num = float(m.group(1))
+    inline_unit = m.group(2).strip()
+    return num, (inline_unit if inline_unit else fallback_unit)
+
 
 up = st.file_uploader("Upload HPTLC plate photo (UV 254 nm, UV 366 nm, or Sprayed)",
                       type=["png", "jpg", "jpeg"])
@@ -120,32 +139,48 @@ with tab1:
 
 # ------------------------------------------------------------------ Tab 2
 with tab2:
-    st.subheader("Step 1: Enter Known Standard Concentrations & Mark Sample Lanes")
-    st.caption("Enter the known concentration for each Standard lane (same unit, e.g., ng/band). "
-               "Mark unknown formulation lanes as Sample.")
+    st.subheader("Step 1: Enter Known Standard Concentrations & Units")
+    st.caption("Type the concentration with or without a unit (e.g., `100 µg/ml` or `100`) "
+               "and choose the unit in the Unit column. Sample results will automatically use the same unit.")
+
+    default_unit = st.selectbox("Default concentration unit", UNIT_OPTIONS, index=2)
 
     base_tbl = pd.DataFrame({
         "lane": lanes,
         "name": [f"Lane {l}" for l in lanes],
         "role": ["Sample"] * len(lanes),
-        "conc": [np.nan] * len(lanes)
+        "conc_input": [""] * len(lanes),
+        "unit": [default_unit] * len(lanes)
     })
-    ed = st.data_editor(
-        base_tbl, hide_index=True, disabled=["lane"], key=f"lane_ed_{len(lanes)}",
+    ed_raw = st.data_editor(
+        base_tbl, hide_index=True, disabled=["lane"], key=f"lane_ed_{len(lanes)}_{default_unit}",
         use_container_width=True,
         column_config={
             "role": st.column_config.SelectboxColumn(
                 "Role", options=["Standard", "Sample", "Ignore"], required=True),
-            "conc": st.column_config.NumberColumn("Known Std Conc (Standards only)", min_value=0.0)
+            "conc_input": st.column_config.TextColumn(
+                "Known Std Conc (e.g. 100 or 100 µg/ml)"),
+            "unit": st.column_config.SelectboxColumn(
+                "Unit", options=UNIT_OPTIONS, required=True)
         }
     )
 
+    # Parse numeric concentration and resolved unit per lane
+    parsed_concs, resolved_units = [], []
+    for row in ed_raw.itertuples():
+        c_num, c_unit = parse_conc_and_unit(row.conc_input, fallback_unit=row.unit)
+        parsed_concs.append(c_num)
+        resolved_units.append(c_unit)
+
+    ed = ed_raw.copy()
+    ed["conc"] = parsed_concs
+    ed["unit"] = resolved_units
+
     st.subheader("Step 2: Map Each Drug / Analyte to Its Standard Lane(s) & Target Rf")
     st.caption("If each Standard lane has a different drug (e.g. Lane 1 = Drug A, Lane 3 = Drug B), "
-               "enter just that lane number in 'Standard lane(s)'. If you have a multi-point curve, "
+               "enter just that lane number in 'Standard lane(s)'. For multi-point calibration, "
                "enter comma-separated lanes like '1, 2, 3'.")
 
-    # Auto-suggest one row per Standard lane using its strongest band Rf
     std_assigned = ed[(ed.role == "Standard") & ed.conc.notna()]
     init_rows = []
     if not std_assigned.empty:
@@ -200,6 +235,10 @@ with tab2:
             st.warning(f"**{aname}**: Enter at least one Standard lane number in 'Standard lane(s)'.")
             continue
 
+        # Determine unit from the first matching standard lane
+        std_unit_rows = ed[ed.lane.isin(parsed_lanes)]
+        analyte_unit = std_unit_rows.iloc[0]["unit"] if not std_unit_rows.empty else default_unit
+
         out = quantify_analyte(
             results, ed, parsed_lanes,
             float(arow["target_rf"]), float(arow["rf_tol"]),
@@ -217,16 +256,24 @@ with tab2:
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Method", "1-Point Ratio" if st_["n"] == 1 else st_["model"])
-        m2.metric("Slope (Area/Conc)", f"{st_['slope']:.4g}")
+        m2.metric(f"Slope (Area / {analyte_unit})", f"{st_['slope']:.4g}")
         m3.metric("R²", "N/A (1 std)" if np.isnan(st_["r2"]) else f"{st_['r2']:.4f}")
         m4.metric("Std Levels", st_["n"])
 
-        smp = out["samples"]
+        smp = out["samples"].copy()
         if not smp.empty:
+            smp["unit"] = analyte_unit
+            smp["conc_with_unit"] = smp["conc_calc"].apply(
+                lambda v: f"{v:.4f} {analyte_unit}" if pd.notna(v) else "N/A"
+            )
             st.dataframe(smp, use_container_width=True)
-            all_sample_tables[aname] = smp.set_index(["lane", "name"])["conc_calc"]
+            all_sample_tables[aname] = smp.set_index(["lane", "name"])["conc_with_unit"]
 
-        excel_sheets[f"{aname[:20]}_Std"] = out["standards"]
+        std_export = out["standards"].copy()
+        if not std_export.empty:
+            std_export["unit"] = analyte_unit
+
+        excel_sheets[f"{aname[:20]}_Std"] = std_export
         excel_sheets[f"{aname[:20]}_Samples"] = smp
 
     if all_sample_tables:
@@ -241,6 +288,5 @@ with tab2:
                 df_sheet.to_excel(xw, sheet_name=sheet_name[:31], index=False)
         st.download_button("Download Complete Excel Report (.xlsx)", buf.getvalue(),
                            "DensiQ_Quantification_Report.xlsx")
-
 
  
